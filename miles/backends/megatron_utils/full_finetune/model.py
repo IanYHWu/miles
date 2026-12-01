@@ -14,6 +14,7 @@ from pathlib import Path
 
 import torch
 from megatron.core.distributed import DistributedDataParallel as DDP
+from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32
 from megatron.core.optimizer.optimizer import ChainedOptimizer
 
 from miles.backends.megatron_utils.model import finalize_model_grads_with_empty_cache, save
@@ -49,17 +50,52 @@ def optim_step(
         finalize_model_grads_with_empty_cache(model, None)
         window.reduction_pending = False
     _apply_adam_params(optimizer, adam_params)
-    found_inf = optimizer.prepare_grads()
-    grad_norm = float(optimizer.get_grad_norm())
-    if found_inf or not math.isfinite(grad_norm):
+    if optimizer.prepare_grads():
         outcome = {"skipped_nonfinite": 1.0}
     else:
-        update_successful, grad_norm, _ = optimizer.step()
-        assert update_successful, "the optimizer refused a step on finite gradients"
-        ModelCompanionWeightVersionUtils.bump_weight_version(model)
-        outcome = {"grad_norm": float(grad_norm)}
+        raw_grad_norm = optimizer.get_grad_norm()
+        grad_norm = 0.0 if raw_grad_norm is None else float(raw_grad_norm)
+        group_norms = _separate_grad_norms(optimizer)
+        if not math.isfinite(grad_norm) or not all(math.isfinite(n) for n in group_norms.values()):
+            outcome = {"skipped_nonfinite": 1.0}
+        else:
+            _clip_ready_grads(optimizer, grad_norm, group_norms)
+            update_successful = optimizer.step_with_ready_grads()
+            assert update_successful, "the optimizer refused a step on finite gradients"
+            ModelCompanionWeightVersionUtils.bump_weight_version(model)
+            outcome = {"grad_norm": grad_norm}
     discard_gradients(model, optimizer, window)
     return outcome
+
+
+def _separate_grad_norms(optimizer: ChainedOptimizer) -> dict[str, float]:
+    """Compute any separate grad-norm group norms (e.g., MTP) once so non-finite group grads are also skipped."""
+    if not hasattr(optimizer, "_compute_grad_norms_by_group"):
+        return {}
+    return {group: float(norm) for group, norm in optimizer._compute_grad_norms_by_group().items()}
+
+
+@torch.no_grad()
+def _clip_ready_grads(optimizer: ChainedOptimizer, grad_norm: float, group_norms: dict[str, float]) -> None:
+    """Clip already-prepared main gradients without re-running prepare_grads or get_grad_norm."""
+    for child in optimizer.chained_optimizers:
+        if getattr(child, "is_stub_optimizer", False) or child.config.clip_grad <= 0.0:
+            continue
+        parameters = child.get_parameters()
+        if not parameters:
+            continue
+        main_params: list[torch.nn.Parameter] = []
+        grouped: dict[str, list[torch.nn.Parameter]] = {}
+        for param in parameters:
+            group = getattr(param, "grad_norm_group", None)
+            if group in group_norms:
+                grouped.setdefault(group, []).append(param)
+            else:
+                main_params.append(param)
+        if main_params:
+            clip_grad_by_total_norm_fp32(main_params, max_norm=child.config.clip_grad, total_norm=grad_norm)
+        for group, params in grouped.items():
+            clip_grad_by_total_norm_fp32(params, max_norm=child.config.clip_grad, total_norm=group_norms[group])
 
 
 def _apply_adam_params(optimizer: ChainedOptimizer, adam_params: dict) -> None:

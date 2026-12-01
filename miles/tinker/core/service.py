@@ -424,6 +424,8 @@ class TinkerService:
 
     def weights_info(self, tenant: str, tinker_path: str) -> dict:
         """What the SDK needs to rebuild a training client from a checkpoint."""
+        if self.config.train_mode == "none":
+            raise UserInputError("this gateway trains nothing and holds no checkpoints")
         model_id, kind, name = parse_tinker_path(tinker_path)
         meta = read_checkpoint_metadata(
             resolve_checkpoint_dir(self.config.checkpoint_root, model_id, kind, name), tenant, tinker_path
@@ -451,6 +453,12 @@ class TinkerService:
 
     def _new_sampling_session(self, tenant: str, session_id: str, model_path: str | None) -> str:
         if model_path is not None:
+            if model_path == "":
+                raise UserInputError("model_path must not be empty")
+            if self.config.train_mode == "none":
+                raise UserInputError(
+                    f"this gateway trains nothing and samples only the base model, not {model_path!r}"
+                )
             resolve_sampler_checkpoint(self.config.checkpoint_root, tenant, model_path, self.config.base_model)
         sampling_session_id = f"sampling-{uuid.uuid4().hex}"
         self.sampling_sessions[sampling_session_id] = SamplingSessionRecord(
@@ -475,6 +483,8 @@ class TinkerService:
         if base_model is not None and base_model != self.config.base_model:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
         model_path = payload.get("model_path")
+        if model_path == "":
+            raise UserInputError("model_path must not be empty")
         sampling_session = None
         if payload.get("sampling_session_id"):
             sampling_session_id = payload["sampling_session_id"]
@@ -485,7 +495,8 @@ class TinkerService:
                 )
             if sampling_session.tenant != tenant:
                 raise OwnershipError("sampling session does not belong to this tenant")
-            model_path = model_path or sampling_session.model_path
+            if model_path is None:
+                model_path = sampling_session.model_path
             seq_id = validate_seq_id(payload["seq_id"], "seq_id", minimum=0)
             if (previous := sampling_session.samples_by_seq.get(seq_id)) is not None:
                 request_id, sequence_ids = previous
@@ -493,7 +504,7 @@ class TinkerService:
                 sampling_session.samples_by_seq[seq_id] = (request_id, sequence_ids)
                 return request_id, sequence_ids
         validate_sample_payload(payload, self.config)
-        if self.config.train_mode == "none" and model_path:
+        if self.config.train_mode == "none" and model_path is not None:
             raise UserInputError(f"this gateway trains nothing and samples only the base model, not {model_path!r}")
         if self.config.train_mode == "full":
             self._check_served(model_path)

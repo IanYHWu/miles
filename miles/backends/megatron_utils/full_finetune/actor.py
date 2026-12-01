@@ -84,13 +84,15 @@ class FullFinetuneTrainRayActor(MegatronTrainRayActor):
         return None
 
     def _load_checkpoint(self, path: str, *, load_optimizer: bool) -> None:
+        # Clear before loading so a partial failure never leaves the actor claiming it still holds initial weights.
+        self._holds_initial_weights = False
         overrides = dict(load=path, ckpt_step=None, finetune=False, no_load_optim=not load_optimizer, no_load_rng=True)
         self._load_state_core(checkpointing_context=None, overrider_for_loading=overrides)
         if not load_optimizer:
             self._reset_optimizer_state()
-        self._holds_initial_weights = False
 
     def _reload_initial_weights(self) -> None:
+        self._holds_initial_weights = False
         overrides = dict(finetune=True, no_load_optim=True, no_load_rng=True)
         self._load_state_core(checkpointing_context=None, overrider_for_loading=overrides)
         self._reset_optimizer_state()

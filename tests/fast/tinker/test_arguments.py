@@ -99,6 +99,7 @@ def test_full_finetune_refuses_conflicting_settings(overrides, message):
         "offload_optimizer_states",
         "stream_optimizer_state_to_disk",
         "chunked_optimizer_state_offload",
+        "streaming_model_checkpoint_save",
     ],
 )
 def test_full_finetune_names_every_unsupported_option(flag):
@@ -111,9 +112,10 @@ def test_full_finetune_names_every_unsupported_option(flag):
     [
         (dict(decoupled_lr=1e-5), "--decoupled-lr"),
         (dict(no_save_optim=True), "--no-save-optim"),
+        (dict(grad_norm_skip_threshold=10.0), "--grad-norm-skip-threshold"),
         (dict(update_weight_transfer_mode="disk-delta"), "--update-weight-transfer-mode disk-delta"),
     ],
-    ids=["decoupled-lr", "no-save-optim", "disk-delta"],
+    ids=["decoupled-lr", "no-save-optim", "grad-norm-skip-threshold", "disk-delta"],
 )
 def test_full_finetune_names_unsupported_values(overrides, name):
     with pytest.raises(ValueError, match=name):

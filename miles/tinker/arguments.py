@@ -1,3 +1,5 @@
+import math
+
 from miles.utils.lora.hf_lora_targets import LORA_TARGET_GROUPS, parse_lora_targets
 from miles.utils.lora.utils import is_lora_enabled
 
@@ -78,9 +80,14 @@ def _validate_full_finetune_args(args) -> None:
     unsupported = {
         # AdamParams carry one learning rate, which a per-group one would override
         "--decoupled-lr": args.decoupled_lr is not None,
-        # save_state must hold the optimizer state load_state restores
+        # save_state must hold the optimizer state load_state restores; streaming saves are model-only
         "--no-save-optim": args.no_save_optim,
-        # its first push only records a baseline, and the gateway pushes nothing at startup
+        "--streaming-model-checkpoint-save": getattr(args, "streaming_model_checkpoint_save", False),
+        # full fine-tuning skips steps only on non-finite gradients; AdamParams controls clipping
+        "--grad-norm-skip-threshold": (
+            (threshold := getattr(args, "grad_norm_skip_threshold", None)) is not None and math.isfinite(threshold)
+        ),
+        # disk-delta is unsupported for on-demand sampler weight pushes
         "--update-weight-transfer-mode disk-delta": args.update_weight_transfer_mode == "disk-delta",
         # these reduce gradients during each backward pass; a window reduces them once, at its optimizer step
         "--overlap-grad-reduce": args.overlap_grad_reduce,

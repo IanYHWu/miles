@@ -80,3 +80,27 @@ def test_only_a_step_taken_changes_the_initial_weights(actor, monkeypatch, outco
 
     assert actor.optim_step({0: {"learning_rate": 1e-6}}) == {0: outcome}
     assert actor._holds_initial_weights is still_initial
+
+
+def test_a_failed_checkpoint_load_forces_the_next_model_to_reload_initial_weights(actor):
+    def fail_load(**_kwargs):
+        raise RuntimeError("corrupt shard")
+
+    actor._load_state_core = fail_load
+    with pytest.raises(RuntimeError, match="corrupt shard"):
+        actor.load_slot(0, 0, 0.0, ckpt_path="/checkpoints/bad", load_optimizer=True)
+    assert not actor._holds_initial_weights
+
+    reloaded = []
+    actor._load_state_core = lambda **kwargs: reloaded.append(kwargs["overrider_for_loading"])
+    actor.load_slot(0, 0, 0.0)
+    assert reloaded == [{"finetune": True, "no_load_optim": True, "no_load_rng": True}]
+    assert actor._holds_initial_weights
+
+
+def test_a_failed_initial_reload_leaves_initial_flag_cleared(actor):
+    actor._holds_initial_weights = False
+    actor._load_state_core = lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("io error"))
+    with pytest.raises(RuntimeError, match="io error"):
+        actor.load_slot(0, 0, 0.0)
+    assert not actor._holds_initial_weights
