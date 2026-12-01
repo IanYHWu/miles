@@ -46,6 +46,7 @@ class JudgeRuntime:
     def __init__(self, config: dict, adapter: JudgeAdapter):
         self._config = dict(config)
         self._adapter = adapter
+        self.api_key_env = self._config.get("api_key_env") or "LLM_JUDGE_API_KEY"
         for key in ("endpoint_url", "model"):
             if not self._config.get(key):
                 raise ValueError(f"Judge requires {key}")
@@ -75,7 +76,7 @@ class JudgeRuntime:
 
     async def chat(self, request: ChatRequest) -> str:
         cfg = self._config
-        key = os.environ.get(cfg.get("api_key_env", "LLM_JUDGE_API_KEY"))
+        key = os.environ.get(self.api_key_env)
         if not key:
             raise ValueError("Judge API credential environment variable is unset")
         _validate_generation_kwargs(request.generation_kwargs)
