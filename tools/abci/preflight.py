@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 import torch
-from scripts.run_qwen3_5_judge import ScriptArgs
+from scripts.run_qwen3_5_judge import DEFAULT_PROMPT_LENGTH
 
 from miles.rollout.llm_judge import ChatRequest, JudgeRuntime
 from miles.utils.function_registry import load_function
@@ -31,7 +31,7 @@ def _sample(row, response):
     return Sample(prompt=row["prompt"], response=response, label=row["reward_model"], metadata=row["extra_info"])
 
 
-async def _probe_judge(runtime, row):
+async def _probe_judge(runtime, adapter, row):
     """One live request through the transport, then one through the adapter on a real row."""
     reply = await asyncio.wait_for(
         runtime.chat(ChatRequest(messages=[{"role": "user", "content": "Reply with the single word OK."}])),
@@ -39,9 +39,16 @@ async def _probe_judge(runtime, row):
     )
     if not reply.strip():
         raise RuntimeError("Live judge probe returned an empty reply")
-    reward = await asyncio.wait_for(runtime.score(_sample(row, "</think>preflight")), timeout=600)
-    if REWARD_KEY not in reward:
-        raise RuntimeError(f"Judge adapter reward has no {REWARD_KEY!r}: {sorted(reward)}")
+    prepared = await asyncio.to_thread(adapter.prepare, _sample(row, "</think>preflight"))
+    if isinstance(prepared, dict):
+        raise RuntimeError("Live judge probe was short-circuited by adapter.prepare; parse_reply was not exercised")
+    if not isinstance(prepared, ChatRequest):
+        raise TypeError("Judge adapter.prepare must return ChatRequest or a reward dictionary")
+    judged = await asyncio.wait_for(runtime.chat(prepared), timeout=600)
+    reward = await asyncio.to_thread(adapter.parse_reply, judged, prepared.context)
+    if not isinstance(reward, dict) or REWARD_KEY not in reward:
+        found = sorted(reward) if isinstance(reward, dict) else type(reward).__name__
+        raise RuntimeError(f"Judge adapter reward has no {REWARD_KEY!r}: {found}")
     print(f"Live judge probe passed ({REWARD_KEY}={reward[REWARD_KEY]})", flush=True)
 
 
@@ -57,7 +64,7 @@ def main():
     tokenizer = load_tokenizer(str(model), local_files_only=True)
     cfg = json.loads(Path(args.judge_config).read_text())
     runtime, adapter = _runtime(cfg)
-    prompt_limit = ScriptArgs(smoke=True, model_name=args.model_name).prompt_length
+    prompt_limit = DEFAULT_PROMPT_LENGTH
     first_row = None
     for name in ("train", "val"):
         rows = pq.read_table(Path(args.data_dir) / f"{name}.parquet").to_pylist()
@@ -86,10 +93,10 @@ def main():
     import transformer_engine
 
     print("sglang", sglang.__version__, "TE", transformer_engine.__version__, "Megatron", megatron.core.__file__)
-    if not os.environ.get(cfg.get("api_key_env", "LLM_JUDGE_API_KEY")):
+    if not os.environ.get(runtime.api_key_env):
         raise ValueError("Judge credential missing")
     if args.probe_judge:
-        asyncio.run(_probe_judge(runtime, first_row))
+        asyncio.run(_probe_judge(runtime, adapter, first_row))
 
 
 if __name__ == "__main__":

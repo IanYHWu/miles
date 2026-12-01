@@ -242,3 +242,39 @@ def test_constant_rate_continuation_restores_scheduler_without_resetting_optimiz
     assert flags[flags.index("--save-retain-interval") + 1] == "245"
     for flag in ("--override-opt-param-scheduler", "--no-load-optim", "--finetune"):
         assert flag not in flags
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "num_gpus_per_node",
+        "rollout_gpus",
+        "num_rollout",
+        "save_interval",
+        "update_interval",
+        "eval_interval",
+        "rollout_batch_size",
+        "samples_per_prompt",
+        "concurrency",
+    ],
+)
+def test_non_positive_intervals_and_batch_knobs_are_rejected(field_name):
+    launcher = import_launch_script(REPO_ROOT / "scripts/run_qwen3_5_judge.py")
+    with pytest.raises(ValueError, match="positive"):
+        launcher.ScriptArgs(**{field_name: 0})
+
+
+def test_wandb_entity_replaces_existing_flag_without_duplicating(monkeypatch):
+    freeze_environment(monkeypatch)
+    monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
+    recording = install_command_recorder(monkeypatch)
+    launcher = import_launch_script(REPO_ROOT / "scripts/run_qwen3_5_judge.py")
+    monkeypatch.setattr(
+        launcher.U,
+        "get_default_wandb_args",
+        lambda *_args, **_kwargs: "--use-wandb --wandb-project default --wandb-entity old-team",
+    )
+    launcher.execute(launcher.ScriptArgs(wandb_entity="new-team"))
+    commands = "\n".join(recording.commands)
+    assert commands.count("--wandb-entity") == 1
+    assert "--wandb-entity new-team" in commands

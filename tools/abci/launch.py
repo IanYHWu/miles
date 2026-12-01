@@ -12,6 +12,8 @@ Credentials never appear in argv.
 import argparse
 import os
 import shlex
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -276,7 +278,9 @@ def _verify_training_resume(args, argv, run_dir):
 
 def _container_role(args):
     _credentials(args.credentials_file)
-    node_cache = "/tmp/miles-" + os.environ.get("PBS_JOBID", "local")
+    job_id = os.environ.get("PBS_JOBID") or "local"
+    node_cache = "/tmp/miles-" + job_id
+    ray_temp_dir = f"/tmp/miles-ray-{job_id.split('.')[0]}"
     os.environ.update(
         {
             "HF_HUB_OFFLINE": "1",
@@ -293,14 +297,14 @@ def _container_role(args):
             "WANDB_DATA_DIR": args.scratch + "/wandb-data",
             "RAY_USAGE_STATS_CONFIG_PATH": args.scratch + "/ray-usage.json",
             "HF_HOME": args.scratch + "/hf",
-            # Kernel caches stay node-local: concurrent writers on several nodes race on a shared Lustre cache.
+            # Kernel and JIT caches stay node-local: concurrent writers on several nodes race on shared Lustre.
             "TRITON_CACHE_DIR": node_cache + "/triton",
             "TORCHINDUCTOR_CACHE_DIR": node_cache + "/inductor",
             "CUDA_CACHE_PATH": node_cache + "/cuda",
+            "SGLANG_CACHE_DIR": node_cache + "/sglang",
+            "FLASHINFER_WORKSPACE_BASE": node_cache + "/flashinfer",
+            "TORCH_EXTENSIONS_DIR": node_cache + "/torch-extensions",
             "XDG_CACHE_HOME": args.scratch + "/cache",
-            "SGLANG_CACHE_DIR": args.scratch + "/sglang",
-            "FLASHINFER_WORKSPACE_BASE": args.scratch + "/flashinfer",
-            "TORCH_EXTENSIONS_DIR": args.scratch + "/torch-extensions",
             "MILES_LOG_DIR": args.scratch + "/logs",
             "OMP_NUM_THREADS": "1",
             "PYTHONUNBUFFERED": "1",
@@ -308,52 +312,66 @@ def _container_role(args):
         }
     )
     os.chdir(args.repo)
-    if args.mode == "preflight":
-        _preflight(args)
-        return
-    start = [
-        "ray",
-        "start",
-        "--num-gpus",
-        "8",
-        "--disable-usage-stats",
-        "--object-store-memory",
-        str(args.ray_object_store_gb * 1024**3),
-    ]
-    if args.role == "worker":
-        deadline = time.monotonic() + 180
-        while True:
-            try:
-                with socket.create_connection((args.head_ip, args.ray_port), timeout=2):
-                    break
-            except OSError as error:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Ray head did not become reachable") from error
-                time.sleep(1)
-        _run(start + ["--address", f"{args.head_ip}:{args.ray_port}", "--block"])
-        return
-    _run(
-        start
-        + [
-            "--head",
-            "--node-ip-address",
-            args.head_ip,
-            "--port",
-            str(args.ray_port),
-            "--dashboard-host",
-            "0.0.0.0",
-            "--dashboard-port",
-            str(args.dashboard_port),
-            "--temp-dir",
-            f"/tmp/miles-ray-{os.environ['PBS_JOBID'].split('.')[0]}",
-        ]
-    )
+    previous_sigterm = signal.signal(signal.SIGTERM, lambda _signum, _frame: (_ for _ in ()).throw(SystemExit(143)))
     try:
-        _preflight(args)
-        _execute_recipe(args)
+        if args.mode == "preflight":
+            try:
+                _preflight(args)
+            finally:
+                shutil.rmtree(node_cache, ignore_errors=True)
+            return
+        start = [
+            "ray",
+            "start",
+            "--num-gpus",
+            "8",
+            "--disable-usage-stats",
+            "--object-store-memory",
+            str(args.ray_object_store_gb * 1024**3),
+            "--temp-dir",
+            ray_temp_dir,
+        ]
+        if args.role == "worker":
+            try:
+                deadline = time.monotonic() + 180
+                while True:
+                    try:
+                        with socket.create_connection((args.head_ip, args.ray_port), timeout=2):
+                            break
+                    except OSError as error:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Ray head did not become reachable") from error
+                        time.sleep(1)
+                _run(start + ["--address", f"{args.head_ip}:{args.ray_port}", "--block"])
+            finally:
+                subprocess.run(["ray", "stop", "--force"], check=False)
+                shutil.rmtree(node_cache, ignore_errors=True)
+                shutil.rmtree(ray_temp_dir, ignore_errors=True)
+            return
+        try:
+            _run(
+                start
+                + [
+                    "--head",
+                    "--node-ip-address",
+                    args.head_ip,
+                    "--port",
+                    str(args.ray_port),
+                    "--dashboard-host",
+                    "0.0.0.0",
+                    "--dashboard-port",
+                    str(args.dashboard_port),
+                ]
+            )
+            _preflight(args)
+            _execute_recipe(args)
+        finally:
+            # This runs inside a dedicated PID namespace, never against another job.
+            subprocess.run(["ray", "stop", "--force"], check=False)
+            shutil.rmtree(node_cache, ignore_errors=True)
+            shutil.rmtree(ray_temp_dir, ignore_errors=True)
     finally:
-        # This runs inside a dedicated PID namespace, never against another job.
-        subprocess.run(["ray", "stop", "--force"], check=False)
+        signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def _host(args):
@@ -366,7 +384,7 @@ def _host(args):
     if trainer:
         if args.actor_nodes < 1:
             raise SystemExit("actor-nodes must be positive")
-        expected, inputs = args.actor_nodes, _trainer_inputs(args)
+        expected, inputs = (args.actor_nodes if args.mode == "train" else 1), _trainer_inputs(args)
     else:
         if min(args.actor_nodes, args.rollout_nodes, args.num_rollout) < 1:
             raise SystemExit("actor-nodes, rollout-nodes and num-rollout must be positive")
@@ -376,9 +394,17 @@ def _host(args):
         inputs = [getattr(args, name) for name in JUDGE_INPUTS]
     if len(nodes) != expected:
         raise SystemExit(f"{args.mode} requires {expected} node(s), found {len(nodes)}")
+    if not Path(args.scratch).is_absolute():
+        raise SystemExit("--scratch must be an absolute path")
     for path in (args.image, args.repo, *inputs):
         if not Path(path).exists():
             raise SystemExit(f"Missing staged input: {path}")
+    if args.credentials_file:
+        creds = Path(args.credentials_file)
+        if not creds.is_absolute():
+            raise SystemExit("--credentials-file must be an absolute path")
+        if not creds.is_file():
+            raise SystemExit(f"Missing credentials file: {args.credentials_file}")
     if args.container_root and not (Path(args.container_root) / "Megatron-LM").is_dir():
         raise SystemExit("--container-root must contain the pinned image's Megatron-LM checkout")
     Path(args.scratch).mkdir(parents=True, exist_ok=True)
@@ -401,16 +427,24 @@ def _host(args):
         "PBS_JOBID=" + os.environ["PBS_JOBID"],
     ]
     bound = [Path("/home"), Path("/groups"), Path(args.scratch)]
+    extra_ro_files = []
     if trainer:
         # Trainer entrypoints may write caches under $HOME: give them a private one in scratch.
         container_home = Path(args.scratch) / "home"
         container_home.mkdir(parents=True, exist_ok=True)
         offset = command.index("--no-home")
         command[offset : offset + 1] = ["--home", f"{container_home}:/tmp/miles-home"]
-        # Make the entrypoint and run config readable wherever they are staged.
-        for directory in dict.fromkeys(Path(path).parent for path in inputs):
-            if not any(directory.is_relative_to(root) for root in bound):
-                command += ["--bind", f"{directory}:{directory}:ro"]
+        extra_ro_files.extend(inputs)
+    if args.credentials_file:
+        extra_ro_files.append(args.credentials_file)
+    # Make external staged inputs and credentials readable wherever they live (including symlink targets).
+    bound_roots = [*bound, *(root.resolve() for root in bound)]
+    extra_dirs = [
+        directory for path in extra_ro_files for directory in (Path(path).parent, Path(path).resolve().parent)
+    ]
+    for directory in dict.fromkeys(extra_dirs):
+        if not any(directory.is_relative_to(root) for root in bound_roots):
+            command += ["--bind", f"{directory}:{directory}:ro"]
     if args.checkpoint_dir:
         checkpoint = Path(args.checkpoint_dir)
         if not checkpoint.is_absolute():
@@ -424,22 +458,30 @@ def _host(args):
     common = [x for x in sys.argv[1:]]
     workers = []
     try:
-        for node in nodes[1:]:
-            # PBS starts workers in this job's allocation. Ray workers retry until
-            # the head comes up; use an explicit wait wrapper instead of SSH agents.
-            workers.append(
-                subprocess.Popen(
-                    ["pbsdsh", "-n", str(slots.index(node)), "--"]
-                    + command
-                    + common
-                    + ["--role", "worker", "--head-ip", head_ip]
+        if args.mode != "preflight":
+            for node in nodes[1:]:
+                # PBS starts workers in this job's allocation. Ray workers retry until
+                # the head comes up; use an explicit wait wrapper instead of SSH agents.
+                workers.append(
+                    subprocess.Popen(
+                        ["pbsdsh", "-n", str(slots.index(node)), "--"]
+                        + command
+                        + common
+                        + ["--role", "worker", "--head-ip", head_ip]
+                    )
                 )
-            )
         _run_head(command + common + ["--role", "head", "--head-ip", head_ip], workers)
     finally:
         for worker in workers:
             worker.terminate()
-            worker.wait()
+        deadline = time.monotonic() + 30
+        for worker in workers:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                worker.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait()
 
 
 if __name__ == "__main__":

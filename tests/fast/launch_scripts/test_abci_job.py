@@ -325,6 +325,106 @@ def test_kernel_caches_are_node_local_and_other_caches_stay_in_scratch(monkeypat
         ("TRITON_CACHE_DIR", "triton"),
         ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
         ("CUDA_CACHE_PATH", "cuda"),
+        ("SGLANG_CACHE_DIR", "sglang"),
+        ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+        ("TORCH_EXTENSIONS_DIR", "torch-extensions"),
     ):
         assert environ[name] == f"/tmp/miles-789.pbs/{leaf}"
     assert environ["HF_HOME"] == f"{tmp_path}/scratch/hf"
+
+
+def test_the_trainer_recipe_preflight_requires_one_node_and_starts_no_workers(monkeypatch, tmp_path):
+    args = _trainer_args(tmp_path, "--mode", "preflight", "--actor-nodes", "2")
+    nodefile = tmp_path / "nodes"
+    nodefile.write_text("node0\n")
+    monkeypatch.setenv("PBS_JOBID", "789.pbs")
+    monkeypatch.setenv("PBS_NODEFILE", str(nodefile))
+    monkeypatch.setattr(launch.socket, "gethostbyname", lambda _: "10.0.0.1")
+    spawned = []
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda cmd: spawned.append(cmd) or Mock())
+    head = Mock()
+    monkeypatch.setattr(launch, "_run_head", head)
+    launch._host(args)
+    assert spawned == []
+    assert head.call_args.args[1] == []
+    with pytest.raises(SystemExit, match="requires 1 node"):
+        _host_command(monkeypatch, tmp_path, args, nodes=2)
+
+
+def test_ray_worker_uses_job_scoped_temp_dir_and_cleans_up_node_local_dirs(monkeypatch, tmp_path):
+    args = _trainer_args(tmp_path, "--mode", "train", "--role", "worker", "--head-ip", "10.0.0.1")
+    environ = {"PBS_JOBID": "789.pbs"}
+    monkeypatch.setattr(launch.os, "environ", environ)
+    monkeypatch.chdir(tmp_path)
+    conn = Mock()
+    conn.__enter__ = lambda self: self
+    conn.__exit__ = lambda self, *exc: None
+    monkeypatch.setattr(launch.socket, "create_connection", lambda addr, timeout: conn)
+    runs = []
+    monkeypatch.setattr(launch, "_run", runs.append)
+    stops = []
+    monkeypatch.setattr(launch.subprocess, "run", lambda argv, check=False: stops.append(argv))
+    removed = []
+    monkeypatch.setattr(launch.shutil, "rmtree", lambda path, ignore_errors=False: removed.append(path))
+    launch._container_role(args)
+    assert len(runs) == 1
+    assert runs[0][runs[0].index("--temp-dir") + 1] == "/tmp/miles-ray-789"
+    assert stops == [["ray", "stop", "--force"]]
+    assert removed == ["/tmp/miles-789.pbs", "/tmp/miles-ray-789"]
+
+
+def test_head_startup_failure_still_stops_ray_and_cleans_up_node_local_dirs(monkeypatch, tmp_path):
+    args = _trainer_args(tmp_path, "--mode", "train", "--role", "head", "--head-ip", "10.0.0.1")
+    environ = {"PBS_JOBID": ""}
+    monkeypatch.setattr(launch.os, "environ", environ)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(launch, "_run", lambda _argv: (_ for _ in ()).throw(RuntimeError("ray failed")))
+    stops = []
+    monkeypatch.setattr(launch.subprocess, "run", lambda argv, check=False: stops.append(argv))
+    removed = []
+    monkeypatch.setattr(launch.shutil, "rmtree", lambda path, ignore_errors=False: removed.append(path))
+    with pytest.raises(RuntimeError, match="ray failed"):
+        launch._container_role(args)
+    assert stops == [["ray", "stop", "--force"]]
+    assert removed == ["/tmp/miles-local", "/tmp/miles-ray-local"]
+
+
+def test_host_kills_unresponsive_worker_on_teardown(monkeypatch, tmp_path):
+    args = _trainer_args(tmp_path, "--mode", "train", "--actor-nodes", "2")
+    nodefile = tmp_path / "nodes"
+    nodefile.write_text("node0\nnode1\n")
+    monkeypatch.setenv("PBS_JOBID", "789.pbs")
+    monkeypatch.setenv("PBS_NODEFILE", str(nodefile))
+    monkeypatch.setattr(launch.socket, "gethostbyname", lambda _: "10.0.0.1")
+    worker = Mock()
+    worker.wait.side_effect = [launch.subprocess.TimeoutExpired(["pbsdsh"], 30), 0]
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda cmd: worker)
+    monkeypatch.setattr(launch, "_run_head", Mock())
+    launch._host(args)
+    worker.terminate.assert_called_once()
+    worker.kill.assert_called_once()
+    assert worker.wait.call_count == 2
+
+
+def test_host_validates_absolute_scratch_and_external_credentials(monkeypatch, tmp_path):
+    relative = _trainer_args(tmp_path, "--mode", "preflight")
+    relative.scratch = "relative/scratch"
+    with pytest.raises(SystemExit, match="--scratch must be an absolute path"):
+        _host_command(monkeypatch, tmp_path, relative, nodes=1)
+
+    rel_creds = _trainer_args(tmp_path, "--mode", "preflight", "--credentials-file", "relative/keys.txt")
+    with pytest.raises(SystemExit, match="--credentials-file must be an absolute path"):
+        _host_command(monkeypatch, tmp_path, rel_creds, nodes=1)
+
+    missing_creds = _trainer_args(tmp_path, "--mode", "preflight", "--credentials-file", str(tmp_path / "missing.txt"))
+    with pytest.raises(SystemExit, match="Missing credentials file"):
+        _host_command(monkeypatch, tmp_path, missing_creds, nodes=1)
+
+    creds_dir = tmp_path / "creds"
+    creds_dir.mkdir()
+    creds_file = creds_dir / "keys.txt"
+    creds_file.write_text("wandb: test\n")
+    valid_creds = _trainer_args(tmp_path, "--mode", "preflight", "--credentials-file", str(creds_file))
+    command = _host_command(monkeypatch, tmp_path, valid_creds, nodes=1)
+    if not creds_dir.is_relative_to("/home"):
+        assert f"{creds_dir}:{creds_dir}:ro" in command

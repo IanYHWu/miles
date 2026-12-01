@@ -23,6 +23,8 @@ import typer
 
 from miles.utils.external_utils import command_utils as U
 
+DEFAULT_PROMPT_LENGTH = 2048
+
 
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
@@ -52,7 +54,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_batch_size: int = 32
     samples_per_prompt: int = 16
     response_length: int = 92160
-    prompt_length: int = 2048
+    prompt_length: int = DEFAULT_PROMPT_LENGTH
     context_length: int = 94464
     lr: float = 5e-7
     clip_low: float = 10.0
@@ -110,6 +112,21 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("GPUs per rollout engine must be divisible by attention DP and EP")
         if self.rollout_max_mamba_cache_size is not None and self.rollout_max_mamba_cache_size < 1:
             raise ValueError("Mamba cache size must be positive")
+        if (
+            min(
+                self.num_gpus_per_node,
+                self.rollout_gpus,
+                self.num_rollout,
+                self.save_interval,
+                self.update_interval,
+                self.eval_interval,
+                self.rollout_batch_size,
+                self.samples_per_prompt,
+                self.concurrency,
+            )
+            < 1
+        ):
+            raise ValueError("GPU counts, intervals, batch sizes, and concurrency must be positive")
         if self.check_initial_weights and self.load:
             raise ValueError("Initial HF weight comparison requires a fresh run without --load")
         if self.model_name == "Qwen3.5-122B-A10B" and not self.smoke and self.train_ep == 1:
@@ -216,7 +233,10 @@ def execute(args: ScriptArgs):
     if wandb and args.wandb_project:
         wandb[wandb.index("--wandb-project") + 1] = args.wandb_project
     if wandb and args.wandb_entity:
-        wandb += ["--wandb-entity", args.wandb_entity]
+        if "--wandb-entity" in wandb:
+            wandb[wandb.index("--wandb-entity") + 1] = args.wandb_entity
+        else:
+            wandb += ["--wandb-entity", args.wandb_entity]
     backend.execute_train(
         train_args=_train_args(args) + " " + shlex.join(wandb),
         num_gpus_per_node=args.num_gpus_per_node,
